@@ -29,7 +29,21 @@ query type. See examples/custom_client for a non-BEIR integration.
 """
 
 from evalkit.corpus import Doc, Query, load_corpus, load_qrels, load_queries
+
+# Importing goldens registers the built-in jsonl/yaml/csv loaders.
+from evalkit.goldens import GoldenCase, GoldenError, GoldenSet, load_goldens
 from evalkit.metrics import ndcg_at_k, recall_at_k
+from evalkit.registry import (
+    AggregateFn,
+    CaseMetricFn,
+    LoaderFn,
+    RegistryError,
+    register_aggregate,
+    register_loader,
+    register_metric,
+    registered,
+)
+from evalkit.results import CaseResult
 from evalkit.runner import (
     DEFAULT_METRICS,
     METRICS,
@@ -40,6 +54,13 @@ from evalkit.runner import (
     run,
 )
 from evalkit.significance import BootstrapResult, paired_bootstrap
+from evalkit.targets import (
+    CallableTarget,
+    HttpTarget,
+    Target,
+    TargetError,
+    TargetResponse,
+)
 
 __version__ = "0.1.0"
 
@@ -48,19 +69,37 @@ __version__ = "0.1.0"
 __all__ = [
     "DEFAULT_METRICS",
     "METRICS",
+    "AggregateFn",
     "BootstrapResult",
+    "CallableTarget",
+    "CaseMetricFn",
+    "CaseResult",
     "Doc",
+    "GoldenCase",
+    "GoldenError",
+    "GoldenSet",
+    "HttpTarget",
+    "LoaderFn",
     "MetricFn",
     "Query",
     "QueryResult",
+    "RegistryError",
     "Retriever",
     "RunResult",
+    "Target",
+    "TargetError",
+    "TargetResponse",
     "__version__",
     "load_corpus",
+    "load_goldens",
     "load_qrels",
     "load_queries",
     "ndcg_at_k",
     "paired_bootstrap",
     "recall_at_k",
+    "register_aggregate",
+    "register_loader",
+    "register_metric",
+    "registered",
     "run",
 ]

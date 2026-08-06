@@ -14,7 +14,12 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "anthropic>=0.120.2",
+    "httpx>=0.28.1",
     "numpy>=2.0",
+    "pydantic>=2.13.4",
+    "pyyaml>=6.0.3",
+    "typer>=0.27.1",
 ]
 
 [project.urls]
@@ -26,6 +31,7 @@ dev = [
     "pytest>=8.0",
     "mypy>=1.11",
     "ruff>=0.6",
+    "types-pyyaml>=6.0.12.20260724",
 ]
 
 [build-system]
@@ -42,6 +48,15 @@ testpaths = ["tests"]
 [tool.mypy]
 strict = true
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+# test_metrics.py is frozen by acceptance criterion 1 ("all existing tests pass
+# unchanged"), so its missing return annotations cannot be fixed here. Scoped to
+# that one module so every other test file is checked at full strictness — the
+# review found several `type: ignore` codes that were guessed and suppressing
+# nothing, which only checking the tests can catch.
+module = ["tests.test_metrics"]
+disable_error_code = ["no-untyped-def"]
 
 [tool.ruff]
 # 88 matches the formatting the copied modules already carry. Changing it would

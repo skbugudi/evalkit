@@ -12,6 +12,6 @@ jobs:
       - run: uv sync --all-extras --dev
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run mypy src
+      - run: uv run mypy src tests
       - run: uv run pytest
       - run: uv run python examples/custom_client/evaluate.py
