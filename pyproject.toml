@@ -14,7 +14,12 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "anthropic>=0.120.2",
+    "httpx>=0.28.1",
     "numpy>=2.0",
+    "pydantic>=2.13.4",
+    "pyyaml>=6.0.3",
+    "typer>=0.27.1",
 ]
 
 [project.urls]
@@ -26,6 +31,7 @@ dev = [
     "pytest>=8.0",
     "mypy>=1.11",
     "ruff>=0.6",
+    "types-pyyaml>=6.0.12.20260724",
 ]
 
 [build-system]
