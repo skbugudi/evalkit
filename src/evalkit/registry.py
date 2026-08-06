@@ -4,7 +4,7 @@ functions — never by editing anything inside `evalkit`.
 Three registries, because three genuinely different signatures exist:
 
     @register_metric("recall@1")     (TargetResponse, GoldenCase) -> float
-    @register_aggregate("latency_p95")  (rows, responses)         -> float
+    @register_aggregate("latency_p95")  (Sequence[CaseResult])    -> float
     @register_loader("jsonl")        (Path)                       -> GoldenSet
 
 A per-case metric scores one response against one golden. An aggregate needs the
@@ -24,20 +24,19 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard, types only
     from evalkit.goldens import GoldenCase, GoldenSet
-    from evalkit.runner import QueryResult
+    from evalkit.results import CaseResult
     from evalkit.targets import TargetResponse
 
 # NOTE: `runner.MetricFn` is a different, older shape — (retrieved, relevant, k).
 # These names are deliberately distinct so the two never get confused.
 CaseMetricFn = Callable[["TargetResponse", "GoldenCase"], float]
 
-# An aggregate receives already-paired (row, response) tuples rather than two
-# parallel sequences. Parallel sequences would align by index, and TargetResponse
-# carries no id — so a mis-ordering would silently produce a plausible wrong
-# number in the one place this package cannot afford it, given that per-query
-# id alignment is what paired_bootstrap's statistical power depends on.
-AggregatePair = tuple["QueryResult", "TargetResponse"]
-AggregateFn = Callable[[Sequence[AggregatePair]], float]
+# An aggregate receives ONE sequence of rows, each already carrying the response
+# that produced it (see results.CaseResult). Two parallel sequences would align
+# by index, and TargetResponse carries no id — a mis-ordering would silently
+# produce a plausible wrong number in the one place this package cannot afford
+# it, since per-query id alignment is what paired_bootstrap's power depends on.
+AggregateFn = Callable[[Sequence["CaseResult"]], float]
 
 LoaderFn = Callable[[Path], "GoldenSet"]
 
@@ -163,7 +162,6 @@ def _reset_for_tests() -> None:
 
 __all__ = [
     "AggregateFn",
-    "AggregatePair",
     "CaseMetricFn",
     "LoaderFn",
     "RegistryError",

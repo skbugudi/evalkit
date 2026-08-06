@@ -43,6 +43,7 @@ from evalkit.registry import (
     register_metric,
     registered,
 )
+from evalkit.results import CaseResult
 from evalkit.runner import (
     DEFAULT_METRICS,
     METRICS,
@@ -72,6 +73,7 @@ __all__ = [
     "BootstrapResult",
     "CallableTarget",
     "CaseMetricFn",
+    "CaseResult",
     "Doc",
     "GoldenCase",
     "GoldenError",
