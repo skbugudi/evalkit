@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard, types only
     from evalkit.goldens import GoldenCase, GoldenSet
@@ -30,23 +30,38 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle guard, types only
 # NOTE: `runner.MetricFn` is a different, older shape — (retrieved, relevant, k).
 # These names are deliberately distinct so the two never get confused.
 CaseMetricFn = Callable[["TargetResponse", "GoldenCase"], float]
-AggregateFn = Callable[[Sequence["QueryResult"], Sequence["TargetResponse"]], float]
+
+# An aggregate receives already-paired (row, response) tuples rather than two
+# parallel sequences. Parallel sequences would align by index, and TargetResponse
+# carries no id — so a mis-ordering would silently produce a plausible wrong
+# number in the one place this package cannot afford it, given that per-query
+# id alignment is what paired_bootstrap's statistical power depends on.
+AggregatePair = tuple["QueryResult", "TargetResponse"]
+AggregateFn = Callable[[Sequence[AggregatePair]], float]
+
 LoaderFn = Callable[[Path], "GoldenSet"]
 
 _METRICS: dict[str, CaseMetricFn] = {}
 _AGGREGATES: dict[str, AggregateFn] = {}
 _LOADERS: dict[str, LoaderFn] = {}
 
-M = TypeVar("M", bound=CaseMetricFn)
-A = TypeVar("A", bound=AggregateFn)
-L = TypeVar("L", bound=LoaderFn)
-
 
 class RegistryError(RuntimeError):
     """Raised on duplicate registration or lookup of an unknown name."""
 
 
-def _claim(table: Mapping[str, object], name: str, kind: str) -> None:
+def _claim(
+    table: Mapping[str, object],
+    name: str,
+    kind: str,
+    exclusive_with: Mapping[str, object] | None = None,
+) -> None:
+    """Reserve `name` in `table`, refusing duplicates.
+
+    `exclusive_with` is passed explicitly rather than inferred from the table's
+    identity: an inferred rule is a denylist that silently does the wrong thing
+    the day a fourth registry is added.
+    """
     if not name:
         raise RegistryError(f"{kind} name must be a non-empty string")
     if name in table:
@@ -55,38 +70,37 @@ def _claim(table: Mapping[str, object], name: str, kind: str) -> None:
             f"pick another or remove the earlier registration."
         )
     # A name registered as both a per-case metric and an aggregate would make
-    # `checks.py` resolution ambiguous, so the namespaces are kept disjoint.
-    other = _AGGREGATES if table is _METRICS else _METRICS
-    if table is not _LOADERS and name in other:
+    # `checks.py` resolution ambiguous, so those namespaces are kept disjoint.
+    if exclusive_with is not None and name in exclusive_with:
         raise RegistryError(
             f"{name!r} is already registered in the other metric namespace; "
             f"a name may be a per-case metric or an aggregate, not both."
         )
 
 
-def register_metric(name: str) -> Callable[[M], M]:
+def register_metric[M: CaseMetricFn](name: str) -> Callable[[M], M]:
     """Register a per-case metric: (TargetResponse, GoldenCase) -> float."""
 
     def decorate(fn: M) -> M:
-        _claim(_METRICS, name, "metric")
+        _claim(_METRICS, name, "metric", exclusive_with=_AGGREGATES)
         _METRICS[name] = fn
         return fn
 
     return decorate
 
 
-def register_aggregate(name: str) -> Callable[[A], A]:
-    """Register a whole-run metric: (rows, responses) -> float."""
+def register_aggregate[A: AggregateFn](name: str) -> Callable[[A], A]:
+    """Register a whole-run metric: (paired rows and responses) -> float."""
 
     def decorate(fn: A) -> A:
-        _claim(_AGGREGATES, name, "aggregate")
+        _claim(_AGGREGATES, name, "aggregate", exclusive_with=_METRICS)
         _AGGREGATES[name] = fn
         return fn
 
     return decorate
 
 
-def register_loader(name: str) -> Callable[[L], L]:
+def register_loader[L: LoaderFn](name: str) -> Callable[[L], L]:
     """Register a golden-set loader: (Path) -> GoldenSet."""
 
     def decorate(fn: L) -> L:
@@ -149,6 +163,7 @@ def _reset_for_tests() -> None:
 
 __all__ = [
     "AggregateFn",
+    "AggregatePair",
     "CaseMetricFn",
     "LoaderFn",
     "RegistryError",

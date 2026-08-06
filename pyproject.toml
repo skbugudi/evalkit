@@ -49,6 +49,15 @@ testpaths = ["tests"]
 strict = true
 mypy_path = "src"
 
+[[tool.mypy.overrides]]
+# test_metrics.py is frozen by acceptance criterion 1 ("all existing tests pass
+# unchanged"), so its missing return annotations cannot be fixed here. Scoped to
+# that one module so every other test file is checked at full strictness — the
+# review found several `type: ignore` codes that were guessed and suppressing
+# nothing, which only checking the tests can catch.
+module = ["tests.test_metrics"]
+disable_error_code = ["no-untyped-def"]
+
 [tool.ruff]
 # 88 matches the formatting the copied modules already carry. Changing it would
 # reformat metrics/runner/significance/corpus, which are copied verbatim from a

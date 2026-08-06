@@ -1,16 +1,22 @@
 """Live-service target: POSTs a payload per case and extracts the output.
 
-Retry policy: exactly one retry, on a 5xx or a timeout only. A 4xx is a
-malformed request and retrying it just spends money twice. Latency is measured
-around the whole attempt sequence including the retry, because that is what a
-user would have waited.
+Retry policy: exactly one retry, on a 5xx or a transport failure (timeout,
+connection error) only. A 4xx is a malformed request and retrying it just spends
+money twice. Latency is measured around the whole attempt sequence including the
+retry, because that is what a user would have waited.
+
+One `httpx.Client` is reused for the life of the target. A client per case would
+pay a fresh TCP+TLS handshake every time, and since latency is measured around
+the call that handshake would land inside `latency_ms` — systematically
+inflating the very percentiles this package exists to gate on.
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from types import TracebackType
+from typing import Any, Self
 
 import httpx
 
@@ -22,7 +28,16 @@ Extract = Callable[[dict[str, Any]], list[str] | str]
 
 # Fields lifted into `meta` when the service exposes them. `raw` keeps
 # everything regardless; this is only about what checks can reach conveniently.
-_META_KEYS = ("cost_usd", "cache_hit", "cached", "model", "tier", "trace_id")
+# Override per target with `meta_keys=` — a client should never need to edit
+# this package to surface its own field.
+DEFAULT_META_KEYS: tuple[str, ...] = (
+    "cost_usd",
+    "cache_hit",
+    "cached",
+    "model",
+    "tier",
+    "trace_id",
+)
 
 
 class HttpTarget:
@@ -37,6 +52,7 @@ class HttpTarget:
         headers: Mapping[str, str] | None = None,
         timeout_s: float = 30.0,
         client: httpx.Client | None = None,
+        meta_keys: Sequence[str] = DEFAULT_META_KEYS,
     ) -> None:
         if not url:
             raise TargetError("HttpTarget requires a url")
@@ -48,33 +64,76 @@ class HttpTarget:
         self._extract = extract
         self._headers = dict(headers or {})
         self._timeout_s = timeout_s
+        self._meta_keys = tuple(meta_keys)
         # An injected client is how tests drive this offline, via
-        # httpx.MockTransport — no network, no extra dependency.
-        self._client = client
+        # httpx.MockTransport — no network, no extra dependency. When none is
+        # injected we own one and reuse it across cases.
+        self._injected_client = client
+        self._owned_client: httpx.Client | None = None
 
-    def _post_once(self, payload: dict[str, Any]) -> httpx.Response:
-        if self._client is not None:
-            return self._client.post(
-                self.url, json=payload, headers=self._headers, timeout=self._timeout_s
-            )
-        with httpx.Client(timeout=self._timeout_s) as client:
-            return client.post(self.url, json=payload, headers=self._headers)
+    @property
+    def _http(self) -> httpx.Client:
+        if self._injected_client is not None:
+            return self._injected_client
+        if self._owned_client is None:
+            self._owned_client = httpx.Client(timeout=self._timeout_s)
+        return self._owned_client
+
+    def close(self) -> None:
+        """Release the connection pool. No-op when a client was injected."""
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def invoke(self, case: GoldenCase) -> TargetResponse:
-        payload = self._build_payload(case)
-        started = time.perf_counter()
+        # Wrapped for the same reason extract() is: over a 500-case run a bare
+        # KeyError with no case id tells you nothing about which case broke.
+        try:
+            payload = self._build_payload(case)
+        except Exception as exc:
+            raise TargetError(
+                f"{self.name}: case {case.id!r}: build_payload() raised {exc!r}"
+            ) from exc
 
+        started = time.perf_counter()
         response: httpx.Response | None = None
         last_error: Exception | None = None
+        attempts = 0
+
         for attempt in (1, 2):
+            attempts = attempt
             try:
-                response = self._post_once(payload)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                response = self._http.post(
+                    self.url,
+                    json=payload,
+                    headers=self._headers,
+                    timeout=self._timeout_s,
+                )
+            except httpx.TransportError as exc:
+                # TimeoutException subclasses TransportError, so this covers
+                # both the spec's "timeout" and connection-level failures.
                 last_error = exc
                 response = None
                 if attempt == 2:
                     break
                 continue
+            except httpx.HTTPError as exc:
+                # e.g. TooManyRedirects — not retryable, but must still surface
+                # as a TargetError so callers have one exception type to catch.
+                raise TargetError(
+                    f"{self.name}: case {case.id!r}: HTTP client error {exc!r}"
+                ) from exc
 
             if response.status_code >= 500 and attempt == 1:
                 last_error = TargetError(f"HTTP {response.status_code}")
@@ -85,20 +144,29 @@ class HttpTarget:
 
         if response is None:
             raise TargetError(
-                f"{self.name}: case {case.id!r} failed after retry — {last_error!r}"
+                f"{self.name}: case {case.id!r} failed after {attempts} attempt(s) — {last_error!r}"
             ) from last_error
         if response.status_code >= 400:
             raise TargetError(
                 f"{self.name}: case {case.id!r} returned HTTP {response.status_code} "
-                f"({'retried once' if response.status_code >= 500 else 'not retried; 4xx is a bad request'})"
+                f"after {attempts} attempt(s)"
             )
 
         try:
-            body: dict[str, Any] = response.json()
+            body: Any = response.json()
         except ValueError as exc:
             raise TargetError(
                 f"{self.name}: case {case.id!r} returned non-JSON body"
             ) from exc
+
+        # response.json() is typed Any, so without this a JSON array would flow
+        # into `raw` (declared dict) and turn `k in body` into a value-membership
+        # test — producing a bare TypeError out of invoke().
+        if not isinstance(body, dict):
+            raise TargetError(
+                f"{self.name}: case {case.id!r} returned a JSON "
+                f"{type(body).__name__}, expected an object"
+            )
 
         try:
             output = self._extract(body)
@@ -113,11 +181,11 @@ class HttpTarget:
                 f"{type(output).__name__}; expected a list of ids or a string"
             )
 
-        meta = {k: body[k] for k in _META_KEYS if k in body}
+        meta = {k: body[k] for k in self._meta_keys if k in body}
         return TargetResponse(output=output, latency_ms=latency_ms, raw=body, meta=meta)
 
     def __repr__(self) -> str:
         return f"<HttpTarget {self.name!r} {self.url}>"
 
 
-__all__ = ["BuildPayload", "Extract", "HttpTarget"]
+__all__ = ["DEFAULT_META_KEYS", "BuildPayload", "Extract", "HttpTarget"]

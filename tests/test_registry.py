@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+from typing import Any
+
 import pytest
 
 from evalkit import registry
+from evalkit.goldens import GoldenCase, GoldenSet
 from evalkit.registry import (
     RegistryError,
     get_loader,
@@ -19,7 +23,7 @@ from evalkit.registry import (
 
 
 @pytest.fixture(autouse=True)
-def _isolate_registries():
+def _isolate_registries() -> Iterator[None]:
     """Each test gets clean registries, then the real ones are restored."""
     saved = (
         dict(registry._METRICS),
@@ -71,7 +75,7 @@ def test_a_name_cannot_be_both_per_case_and_aggregate() -> None:
     with pytest.raises(RegistryError, match="not both"):
 
         @register_aggregate("clash")
-        def _a(rows, responses) -> float:  # type: ignore[no-untyped-def]
+        def _a(pairs: Sequence[Any]) -> float:
             return 1.0
 
 
@@ -100,7 +104,7 @@ def test_resolve_finds_either_namespace_and_is_aggregate_distinguishes() -> None
         return 1.0
 
     @register_aggregate("whole_run")
-    def _a(rows, responses) -> float:  # type: ignore[no-untyped-def]
+    def _a(pairs: Sequence[Any]) -> float:
         return 2.0
 
     assert resolve("per_case") is _m
@@ -125,7 +129,7 @@ def test_loader_namespace_is_separate_from_metrics() -> None:
 
 def test_registered_snapshot_reports_all_three_namespaces() -> None:
     register_metric("m")(lambda r, c: 1.0)
-    register_aggregate("a")(lambda rows, resp: 1.0)
-    register_loader("l")(lambda p: None)  # type: ignore[arg-type,return-value]
+    register_aggregate("a")(lambda pairs: 1.0)
+    register_loader("l")(lambda p: GoldenSet([GoldenCase(id="x", query="q")]))
 
     assert registered() == {"metrics": ["m"], "aggregates": ["a"], "loaders": ["l"]}

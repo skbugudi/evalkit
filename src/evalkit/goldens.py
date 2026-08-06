@@ -53,6 +53,14 @@ class GoldenSet:
     """An ordered, id-unique collection of GoldenCase."""
 
     def __init__(self, cases: Sequence[GoldenCase], source: Path | None = None) -> None:
+        # A file that loads to zero cases is a configuration error essentially
+        # every time — wrong path, truncated file, wrong CSV dialect. An empty
+        # set built in code is fine; one read from disk is not.
+        if source is not None and not cases:
+            raise GoldenError(
+                f"{source}: loaded 0 cases. Check the path and format — an empty "
+                f"golden set would score every metric against nothing."
+            )
         seen: dict[str, int] = {}
         for i, case in enumerate(cases):
             if case.id in seen:
@@ -106,7 +114,11 @@ def _case_from_mapping(row: dict[str, Any], where: str) -> GoldenCase:
         raise GoldenError(
             f"{where}: each case must be a mapping, got {type(row).__name__}"
         )
-    missing = [k for k in ("id", "query") if not row.get(k)]
+    # `is None`/blank rather than truthiness: an id of 0 is legitimate, and
+    # rejecting it as "missing" would name the wrong problem.
+    missing = [
+        k for k in ("id", "query") if row.get(k) is None or str(row[k]).strip() == ""
+    ]
     if missing:
         raise GoldenError(
             f"{where}: case is missing required field(s): {', '.join(missing)}"
@@ -116,8 +128,20 @@ def _case_from_mapping(row: dict[str, Any], where: str) -> GoldenCase:
     # Anything not part of the schema is preserved as context rather than
     # dropped, so a golden file can carry per-case data the target needs.
     for key, value in row.items():
-        if key not in known:
-            context.setdefault(key, value)
+        if key in known:
+            continue
+        if key is None:
+            # csv.DictReader parks surplus columns under a None restkey, and a
+            # None dict key breaks JSON serialisation of the run artifact.
+            raise GoldenError(
+                f"{where}: row has more columns than headers (surplus: {value!r})"
+            )
+        if key in context:
+            raise GoldenError(
+                f"{where}: {key!r} appears both as a top-level field and inside "
+                f"`context`; remove one so the precedence is unambiguous"
+            )
+        context[key] = value
     return GoldenCase(
         id=str(row["id"]),
         query=str(row["query"]),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -14,7 +15,7 @@ from evalkit.goldens import (
     load_goldens,
 )
 
-ROWS = [
+ROWS: list[dict[str, Any]] = [
     {"id": "q1", "query": "cheap pasta", "expected": ["v1", "v2"]},
     {
         "id": "q2",
@@ -25,7 +26,7 @@ ROWS = [
 ]
 
 
-def write_jsonl(tmp_path: Path, rows: list[dict[str, object]]) -> Path:
+def write_jsonl(tmp_path: Path, rows: list[dict[str, Any]]) -> Path:
     path = tmp_path / "g.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     return path
@@ -160,3 +161,49 @@ def test_loader_is_inferred_from_suffix_and_can_be_overridden(tmp_path: Path) ->
 def test_missing_file_raises_before_any_loader_runs(tmp_path: Path) -> None:
     with pytest.raises(GoldenError, match="golden file not found"):
         load_goldens(tmp_path / "nope.jsonl")
+
+
+# ─── fixes from code review ──────────────────────────────────────────────────
+
+
+def test_a_file_that_loads_zero_cases_raises(tmp_path: Path) -> None:
+    """Almost always a wrong path or truncated file; scoring against nothing
+    is never what was intended."""
+    path = tmp_path / "empty.jsonl"
+    path.write_text("")
+    with pytest.raises(GoldenError, match="loaded 0 cases"):
+        load_goldens(path)
+
+
+def test_an_empty_set_built_in_code_is_still_allowed() -> None:
+    assert len(GoldenSet([])) == 0
+
+
+def test_a_zero_id_is_valid_and_not_reported_as_missing(tmp_path: Path) -> None:
+    """Truthiness rejected id=0 and named the wrong problem."""
+    path = write_jsonl(tmp_path, [{"id": 0, "query": "q"}])
+    assert load_goldens(path).get("0").id == "0"
+
+
+def test_a_blank_query_is_rejected(tmp_path: Path) -> None:
+    path = write_jsonl(tmp_path, [{"id": "a", "query": "   "}])
+    with pytest.raises(GoldenError, match="missing required field\\(s\\): query"):
+        load_goldens(path)
+
+
+def test_a_ragged_csv_row_raises_instead_of_making_a_none_key(tmp_path: Path) -> None:
+    """csv.DictReader parks surplus columns under a None key, which would break
+    JSON serialisation of the run artifact."""
+    path = tmp_path / "g.csv"
+    path.write_text("id,query\na,q,surplus\n")
+    with pytest.raises(GoldenError, match="more columns than headers"):
+        load_goldens(path)
+
+
+def test_a_context_key_colliding_with_a_top_level_field_raises(tmp_path: Path) -> None:
+    """Previously setdefault() silently discarded the top-level value."""
+    path = write_jsonl(
+        tmp_path, [{"id": "a", "query": "q", "k": "top", "context": {"k": "ctx"}}]
+    )
+    with pytest.raises(GoldenError, match="appears both as a top-level field"):
+        load_goldens(path)

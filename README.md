@@ -29,7 +29,8 @@ uv add "evalkit @ git+https://github.com/skbugudi/evalkit"
 pip install "evalkit @ git+https://github.com/skbugudi/evalkit"
 ```
 
-Python 3.12+. One runtime dependency: numpy.
+Python 3.12+. Runtime dependencies: `numpy`, `httpx`, `pydantic`, `pyyaml`,
+`typer`, `anthropic` (the last used only by the LLM judge).
 
 ## Why
 
@@ -81,8 +82,11 @@ class RunResult:
 - **`retriever`** — any callable `(query) -> list[str]`, ids best first.
 - **`queries`** — any objects exposing `.id`. Bring your own type.
 - **`qrels`** — `dict[str, set[str]]`, query id to relevant ids.
-- **`metrics`** — spec strings parsed against a registry: `"recall@10"`,
+- **`metrics`** — spec strings parsed against `runner.METRICS`: `"recall@10"`,
   `"ndcg@10"`. Add your own with `METRICS["precision"] = precision_at_k`.
+  **Note:** this is the *runner* metric table, shape `(retrieved, relevant, k)
+  -> float`. It is separate from the `@register_metric` registry used by the
+  target/gate path — see "Two metric tables" below.
 
 A query missing from `qrels` **raises** rather than scoring 0.0. Silently
 scoring an unjudged query as zero makes a broken eval look like a worse system,
@@ -125,6 +129,71 @@ Convenience only; `run()` never requires them.
 > [examples/custom_client](examples/custom_client/). Making the data root
 > configurable is tracked as the first API change.
 
+## Extension points
+
+A client project adds behaviour by decorating its own functions. Nothing in this
+package needs editing.
+
+```python
+from evalkit import register_metric, register_aggregate, register_loader
+
+
+@register_metric("precision")  # (TargetResponse, GoldenCase) -> float
+def precision(response, case) -> float:
+    hits = sum(1 for i in response.ranked_ids[:3] if i in case.relevant)
+    return hits / 3
+
+
+@register_aggregate("latency_p95")  # (paired rows+responses) -> float
+def latency_p95(pairs) -> float: ...
+
+
+@register_loader("parquet")  # (Path) -> GoldenSet
+def load_parquet(path) -> GoldenSet: ...
+```
+
+Duplicate names raise. A name may be a per-case metric **or** an aggregate,
+never both, so check resolution is unambiguous.
+
+### Two metric tables — read this before registering anything
+
+There are currently two, because the retrieval path predates the target path:
+
+| | shape | used by |
+|---|---|---|
+| `runner.METRICS` | `(retrieved, relevant, k) -> float` | `run()` with spec strings like `"recall@10"` |
+| `@register_metric` | `(TargetResponse, GoldenCase) -> float` | the Target/gate path |
+
+Register into the one matching the path you're using. A metric registered in the
+wrong table is simply never found. These converge in a later release.
+
+## Targets and goldens
+
+```python
+from evalkit import CallableTarget, HttpTarget, load_goldens
+
+goldens = load_goldens("goldens/cases.jsonl")  # jsonl | yaml | csv
+
+local = CallableTarget(my_ranker, name="local")
+
+with HttpTarget(
+    url="http://localhost:3001/api/search",
+    name="prod",
+    build_payload=lambda case: {"q": case.query},
+    extract=lambda body: [r["id"] for r in body["results"]],
+    meta_keys=("cost_usd", "my_custom_field"),
+) as remote:
+    response = remote.invoke(goldens.get("q1"))
+```
+
+`HttpTarget` retries once on a 5xx or a transport failure, never on a 4xx, and
+measures latency across the whole attempt sequence. It reuses one connection
+pool, so use it as a context manager (or call `.close()`).
+
+Everything fails loudly: an unreachable target, a malformed golden, a JSON body
+that isn't an object, or a golden file that loads zero cases all raise rather
+than producing a zero that looks like a quality regression.
+
 ## Example
 
 [examples/custom_client](examples/custom_client/) evaluates an HTTP-style client
@@ -150,8 +219,8 @@ Paired bootstrap (10,000 resamples):
 
 ```bash
 uv sync
-uv run pytest          # 38 tests
-uv run mypy src        # strict
+uv run pytest          # 101 tests, all offline
+uv run mypy src tests  # strict
 uv run ruff check .
 ```
 
