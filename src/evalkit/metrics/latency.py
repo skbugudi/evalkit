@@ -36,22 +36,22 @@ def _latencies(rows: Sequence[CaseResult]) -> list[float]:
     return sorted(row.response.latency_ms for row in rows)
 
 
-@register_aggregate("latency_p50")
+@register_aggregate("latency_p50", higher_is_better=False)
 def latency_p50(rows: Sequence[CaseResult]) -> float:
     return percentile(_latencies(rows), 50)
 
 
-@register_aggregate("latency_p95")
+@register_aggregate("latency_p95", higher_is_better=False)
 def latency_p95(rows: Sequence[CaseResult]) -> float:
     return percentile(_latencies(rows), 95)
 
 
-@register_aggregate("latency_p99")
+@register_aggregate("latency_p99", higher_is_better=False)
 def latency_p99(rows: Sequence[CaseResult]) -> float:
     return percentile(_latencies(rows), 99)
 
 
-@register_aggregate("latency_mean")
+@register_aggregate("latency_mean", higher_is_better=False)
 def latency_mean(rows: Sequence[CaseResult]) -> float:
     values = _latencies(rows)
     return sum(values) / len(values) if values else 0.0

@@ -36,15 +36,22 @@ def _adapt(fn: object, k: int) -> CaseMetricFn:
     return metric
 
 
-def register_retrieval_metric(base: str, fn: object, k: int) -> str:
-    """Register `base@k` as a per-case metric. Returns the registered name."""
+def register_retrieval_metric(
+    base: str, fn: object, k: int, *, higher_is_better: bool
+) -> str:
+    """Register `base@k` as a per-case metric. Returns the registered name.
+
+    No default here either, tempting as one is: `(retrieved, relevant, k)` also
+    describes "rank of the first relevant result", which is lower-is-better and
+    would gate backwards under an assumed True.
+    """
     name = f"{base}@{k}"
-    register_metric(name)(_adapt(fn, k))
+    register_metric(name, higher_is_better=higher_is_better)(_adapt(fn, k))
     return name
 
 
 for _k in DEFAULT_KS:
-    register_retrieval_metric("recall", recall_at_k, _k)
-register_retrieval_metric("ndcg", ndcg_at_k, 10)
+    register_retrieval_metric("recall", recall_at_k, _k, higher_is_better=True)
+register_retrieval_metric("ndcg", ndcg_at_k, 10, higher_is_better=True)
 
 __all__ = ["DEFAULT_KS", "register_retrieval_metric"]

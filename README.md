@@ -138,13 +138,21 @@ package needs editing.
 from evalkit import register_metric, register_aggregate, register_loader
 
 
-@register_metric("precision")  # (TargetResponse, GoldenCase) -> float
+# per-case: (TargetResponse, GoldenCase) -> float
+@register_metric("precision", higher_is_better=True)
 def precision(response, case) -> float:
     hits = sum(1 for i in response.ranked_ids[:3] if i in case.relevant)
     return hits / 3
 
 
-@register_aggregate("cost_per_query")  # (Sequence[CaseResult]) -> float
+# the direction that makes this one a regression is the opposite one
+@register_metric("unsupported_claims", higher_is_better=False)
+def unsupported_claims(response, case) -> float:
+    return float(count_unsupported(response.text))
+
+
+# whole-run: (Sequence[CaseResult]) -> float
+@register_aggregate("cost_per_query", higher_is_better=False)
 def cost_per_query(rows) -> float:
     return sum(r.response.meta.get("cost_usd", 0.0) for r in rows) / len(rows)
 
@@ -155,6 +163,19 @@ def load_parquet(path) -> GoldenSet: ...
 
 Duplicate names raise. A name may be a per-case metric **or** an aggregate,
 never both, so check resolution is unambiguous.
+
+### `higher_is_better` is required
+
+It has no default, on purpose. Which direction counts as a regression is a
+property of the metric, not of the check that reads it — recall falling is a
+regression, an unsupported-claim count falling is an improvement, and
+`max_item_share` and `entropy` point opposite ways on the very same run. Nothing
+outside the metric can know.
+
+Defaulting it to `True` would mean the first lower-is-better metric anyone
+registers silently gates backwards: a regression gate that passes the exact
+change it exists to block, while still reading as coverage. `polarity(name)`
+returns it; unknown names raise rather than assuming a direction.
 
 ### Two metric tables — read this before registering anything
 
@@ -199,12 +220,12 @@ than producing a zero that looks like a quality regression.
 
 Importing `evalkit` registers these. `registered()` returns the live list.
 
-| Name | Kind | Notes |
-|---|---|---|
-| `recall@1/3/5/10/20`, `ndcg@10` | per-case | adapts the verified core functions to `(TargetResponse, GoldenCase)` |
-| `latency_p50/p95/p99`, `latency_mean` | aggregate | **nearest-rank**, not `floor(n·p)` |
-| `max_item_share`, `max_item_share@1/3/10` | aggregate | fraction of **queries** an item appears in |
-| `entropy` | aggregate | normalised to [0, 1] so catalogue sizes compare |
+| Name | Kind | Polarity | Notes |
+|---|---|---|---|
+| `recall@1/3/5/10/20`, `ndcg@10` | per-case | higher better | adapts the verified core functions to `(TargetResponse, GoldenCase)` |
+| `latency_p50/p95/p99`, `latency_mean` | aggregate | lower better | **nearest-rank**, not `floor(n·p)` |
+| `max_item_share`, `max_item_share@1/3/10` | aggregate | lower better | fraction of **queries** an item appears in |
+| `entropy` | aggregate | higher better | normalised to [0, 1] so catalogue sizes compare |
 
 Add a `k` without editing the package:
 
@@ -212,7 +233,8 @@ Add a `k` without editing the package:
 from evalkit.metrics.retrieval import register_retrieval_metric
 from evalkit.metrics.core import recall_at_k
 
-register_retrieval_metric("recall", recall_at_k, 50)  # -> "recall@50"
+# registers "recall@50"
+register_retrieval_metric("recall", recall_at_k, 50, higher_is_better=True)
 ```
 
 **Percentiles are nearest-rank on purpose.** The common hand-written form
@@ -238,7 +260,7 @@ judge = LLMJudge(
     scale=5,
     cache_path=".evalkit/judge-cache.json",
 )
-register_metric("helpfulness")(judge)
+register_metric("helpfulness", higher_is_better=True)(judge)
 ```
 
 The model is a **required** argument. It is part of the eval's definition, not a
@@ -288,6 +310,35 @@ significance test to apply it to.
 
 Metric names are **not** resolved at load time — a config may legitimately name
 a metric the client registers later.
+
+### Comparison
+
+`<=` and `>=` are exact. A threshold is a line, and a tolerance around it just
+moves the line somewhere undocumented.
+
+`==` uses a **fixed** tolerance —
+`math.isclose(observed, threshold, rel_tol=1e-9, abs_tol=1e-12)`. Exact equality
+would mostly work: essentially every legitimate `==` in an eval config is a
+zero-tolerance count (`error_count == 0`) or a boundary rate
+(`pass_rate == 1.0`), and nobody sanely writes `ndcg@10 == 0.7377`. The problem
+is not wrongness but a confusing failure — a report printing `0.0000` beside a
+check that failed on `1e-17`. The `abs_tol` is the load-bearing half: `isclose`
+with only a relative tolerance never matches against zero, which is the main
+case.
+
+The tolerance takes no argument and is not a config key. A per-check tolerance
+is a strictness dial, and a gate whose strictness is tunable per check is a gate
+someone quietly loosens under deadline.
+
+**For a zero-tolerance count, prefer `op: "<="` with `threshold: 0`.** It is
+unambiguous and sidesteps what `==` means on a float entirely.
+
+```yaml
+  - id: no_unsupported_claims
+    metric: unsupported_claims
+    op: "<="
+    threshold: 0
+```
 
 ## Example
 

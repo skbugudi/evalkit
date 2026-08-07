@@ -23,6 +23,8 @@ everything registered.
 from __future__ import annotations
 
 import math
+import operator
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,15 +32,54 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-# Comparison *semantics* live in the gate, not here: this module only validates
-# that an operator is one the gate knows how to apply.
-OPS: frozenset[str] = frozenset({"<=", ">=", "=="})
+# Fixed, deliberately not configurable. See `compare` below.
+REL_TOL = 1e-9
+ABS_TOL = 1e-12
+
+
+def _eq(observed: float, threshold: float) -> bool:
+    """`==` with a tight fixed tolerance.
+
+    Exact equality would mostly work — essentially every legitimate `==` in an
+    eval config is a zero-tolerance count (`error_count == 0`) or a boundary
+    rate (`pass_rate == 1.0`), and nobody sanely writes `ndcg@10 == 0.7377`. The
+    problem is not wrongness but a confusing failure: a report printing 0.0000
+    beside a check that failed on 1e-17.
+
+    `abs_tol` is the load-bearing half. `math.isclose` with only a relative
+    tolerance never matches against zero, because rel_tol scales by
+    `max(|a|, |b|)` — and zero is the main case.
+    """
+    return math.isclose(observed, threshold, rel_tol=REL_TOL, abs_tol=ABS_TOL)
+
+
+# Inequalities stay exact: a threshold is a line, and a tolerance around it just
+# moves the line somewhere undocumented.
+OPS: Mapping[str, Callable[[float, float], bool]] = {
+    "<=": operator.le,
+    ">=": operator.ge,
+    "==": _eq,
+}
 VS_BASELINE_MODES: frozenset[str] = frozenset({"no_significant_regression"})
 LEVELS: frozenset[str] = frozenset({"block", "warn"})
 
 
 class CheckError(ValueError):
     """Raised when a check is malformed or a checks file cannot be loaded."""
+
+
+def compare(op: str, observed: float, threshold: float) -> bool:
+    """Apply `op`. True means the check passes.
+
+    The tolerance on `==` is fixed and takes no argument. A per-check tolerance
+    would be a strictness dial, and a gate whose strictness is tunable per check
+    is a gate someone quietly loosens under deadline. For a zero-tolerance
+    count, prefer `op: "<="` with `threshold: 0` — it is unambiguous and
+    sidesteps the question of what `==` means on a float entirely.
+    """
+    if op not in OPS:
+        raise CheckError(f"unknown op {op!r}. Valid: {', '.join(sorted(OPS))}")
+    return OPS[op](observed, threshold)
 
 
 @dataclass(frozen=True)
@@ -238,10 +279,13 @@ def load_checks(path: Path | str) -> list[CheckSpec]:
 
 
 __all__ = [
+    "ABS_TOL",
     "LEVELS",
     "OPS",
+    "REL_TOL",
     "VS_BASELINE_MODES",
     "CheckError",
     "CheckSpec",
+    "compare",
     "load_checks",
 ]

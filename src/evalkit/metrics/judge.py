@@ -68,7 +68,11 @@ class LLMJudge:
     Register it under whatever name the config refers to:
 
         judge = LLMJudge(rubric=RUBRIC, model="claude-haiku-4-5", scale=5)
-        register_metric("helpfulness")(judge)
+        register_metric("helpfulness", higher_is_better=True)(judge)
+
+    `higher_is_better` is the client's call, not this class's: a rubric scoring
+    helpfulness points up, one scoring "how many unsupported claims" points down,
+    and both are ordinary uses of the same machinery.
     """
 
     def __init__(

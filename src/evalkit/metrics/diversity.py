@@ -65,23 +65,35 @@ def entropy(rows: Sequence[CaseResult], top_k: int | None = None) -> float:
     return bits / math.log2(len(counts))
 
 
+# The two point opposite ways on the same run — concentration is bad, spread is
+# good — which is the clearest case for polarity being declared per metric
+# rather than inferred from anything.
+POLARITY = {"max_item_share": False, "entropy": True}
+
+
 def register_diversity_metric(base: str, top_k: int) -> str:
-    """Register a windowed variant, e.g. `max_item_share@3`."""
+    """Register a windowed variant, e.g. `max_item_share@3`.
+
+    Polarity is inherited from the base rather than passed in: a window changes
+    which slots are counted, never which direction is worse.
+    """
     fn = {"max_item_share": max_item_share, "entropy": entropy}[base]
 
     def windowed(rows: Sequence[CaseResult]) -> float:
         return fn(rows, top_k=top_k)
 
     name = f"{base}@{top_k}"
-    register_aggregate(name)(windowed)
+    register_aggregate(name, higher_is_better=POLARITY[base])(windowed)
     return name
 
 
 # Whole-list variants under the bare name; windowed variants for the slots a
 # user actually sees.
-register_aggregate("max_item_share")(max_item_share)
-register_aggregate("entropy")(entropy)
+register_aggregate("max_item_share", higher_is_better=POLARITY["max_item_share"])(
+    max_item_share
+)
+register_aggregate("entropy", higher_is_better=POLARITY["entropy"])(entropy)
 for _k in (1, 3, 10):
     register_diversity_metric("max_item_share", _k)
 
-__all__ = ["entropy", "max_item_share", "register_diversity_metric"]
+__all__ = ["POLARITY", "entropy", "max_item_share", "register_diversity_metric"]

@@ -77,7 +77,7 @@ def test_a_case_with_no_expected_raises() -> None:
 def test_a_client_can_add_a_k_without_editing_the_package() -> None:
     from evalkit.metrics.core import recall_at_k
 
-    name = register_retrieval_metric("recall", recall_at_k, 4)
+    name = register_retrieval_metric("recall", recall_at_k, 4, higher_is_better=True)
     assert name == "recall@4"
     assert get_metric(name)(response(["x", "y", "d1", "d2"]), case()) == 1.0
 
@@ -86,4 +86,4 @@ def test_registering_the_same_k_twice_raises() -> None:
     from evalkit.metrics.core import recall_at_k
 
     with pytest.raises(RegistryError, match="already registered"):
-        register_retrieval_metric("recall", recall_at_k, 10)
+        register_retrieval_metric("recall", recall_at_k, 10, higher_is_better=True)

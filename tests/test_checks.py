@@ -13,7 +13,14 @@ from pathlib import Path
 
 import pytest
 
-from evalkit.checks import OPS, VS_BASELINE_MODES, CheckError, CheckSpec, load_checks
+from evalkit.checks import (
+    OPS,
+    VS_BASELINE_MODES,
+    CheckError,
+    CheckSpec,
+    compare,
+    load_checks,
+)
 
 
 def write(tmp_path: Path, body: str, name: str = "checks.yaml") -> Path:
@@ -250,3 +257,51 @@ def test_the_error_names_the_file_and_the_check(tmp_path: Path) -> None:
 def test_the_known_modes_are_exactly_what_the_spec_lists() -> None:
     assert set(OPS) == {"<=", ">=", "=="}
     assert VS_BASELINE_MODES == frozenset({"no_significant_regression"})
+
+
+# ─── comparison ──────────────────────────────────────────────────────────────
+
+
+def test_inequalities_are_exact() -> None:
+    assert compare(">=", 0.6, 0.6) is True
+    assert compare(">=", 0.5999999999, 0.6) is False
+    assert compare("<=", 800.0, 800.0) is True
+    assert compare("<=", 800.1, 800.0) is False
+
+
+def test_equality_against_zero_tolerates_float_dust() -> None:
+    """The case a pure relative tolerance cannot handle: isclose(x, 0.0) with
+    only rel_tol never matches, because rel_tol scales by max(|a|, |b|) = 0."""
+    assert compare("==", 0.0, 0.0) is True
+    assert compare("==", 1e-17, 0.0) is True
+    assert compare("==", 1e-13, 0.0) is True
+
+
+def test_equality_against_zero_still_rejects_a_real_count() -> None:
+    """A tolerance loose enough to swallow an actual error is not a gate."""
+    assert compare("==", 1.0, 0.0) is False
+    assert compare("==", 1e-9, 0.0) is False
+
+
+def test_equality_tolerates_accumulated_float_error() -> None:
+    assert compare("==", 0.1 + 0.2, 0.3) is True
+    assert compare("==", 1.0 - 1e-15, 1.0) is True
+
+
+def test_equality_still_rejects_a_genuinely_different_value() -> None:
+    assert compare("==", 0.7378, 0.7377) is False
+    assert compare("==", 0.99, 1.0) is False
+
+
+def test_an_unknown_op_cannot_be_compared() -> None:
+    with pytest.raises(CheckError, match="unknown op"):
+        compare("!=", 1.0, 1.0)
+
+
+def test_the_tolerance_is_not_configurable() -> None:
+    """A per-check tolerance knob is a strictness dial, and a gate whose
+    strictness is tunable per check is a gate someone quietly loosens."""
+    import inspect
+
+    params = list(inspect.signature(compare).parameters)
+    assert params == ["op", "observed", "threshold"]
