@@ -144,8 +144,9 @@ def precision(response, case) -> float:
     return hits / 3
 
 
-@register_aggregate("latency_p95")  # (paired rows+responses) -> float
-def latency_p95(pairs) -> float: ...
+@register_aggregate("cost_per_query")  # (Sequence[CaseResult]) -> float
+def cost_per_query(rows) -> float:
+    return sum(r.response.meta.get("cost_usd", 0.0) for r in rows) / len(rows)
 
 
 @register_loader("parquet")  # (Path) -> GoldenSet
@@ -193,6 +194,100 @@ pool, so use it as a context manager (or call `.close()`).
 Everything fails loudly: an unreachable target, a malformed golden, a JSON body
 that isn't an object, or a golden file that loads zero cases all raise rather
 than producing a zero that looks like a quality regression.
+
+## Built-in metrics
+
+Importing `evalkit` registers these. `registered()` returns the live list.
+
+| Name | Kind | Notes |
+|---|---|---|
+| `recall@1/3/5/10/20`, `ndcg@10` | per-case | adapts the verified core functions to `(TargetResponse, GoldenCase)` |
+| `latency_p50/p95/p99`, `latency_mean` | aggregate | **nearest-rank**, not `floor(n·p)` |
+| `max_item_share`, `max_item_share@1/3/10` | aggregate | fraction of **queries** an item appears in |
+| `entropy` | aggregate | normalised to [0, 1] so catalogue sizes compare |
+
+Add a `k` without editing the package:
+
+```python
+from evalkit.metrics.retrieval import register_retrieval_metric
+from evalkit.metrics.core import recall_at_k
+
+register_retrieval_metric("recall", recall_at_k, 50)  # -> "recall@50"
+```
+
+**Percentiles are nearest-rank on purpose.** The common hand-written form
+`sorted[floor(n * p / 100)]` returns the *maximum* whenever `n · p / 100` is an
+integer — at p95 that is every run size divisible by 20. A 20-case eval then
+reports its worst case and labels it p95.
+
+**`max_item_share` counts queries, not slots.** If 100 queries return 3 items
+each and one item appears in 40 of them, its share is 0.40, not 0.13. The
+question "am I showing everyone the same thing" is about queries; a slot-count
+denominator dilutes exactly that signal. Ids are deduped within one response, so
+a target that repeats an id cannot inflate its own share.
+
+### LLM-as-judge
+
+```python
+from evalkit import register_metric
+from evalkit.metrics import LLMJudge
+
+judge = LLMJudge(
+    rubric="Score 5 if the answer is correct and complete, 1 if it is wrong.",
+    model="claude-haiku-4-5",  # required — there is no default
+    scale=5,
+    cache_path=".evalkit/judge-cache.json",
+)
+register_metric("helpfulness")(judge)
+```
+
+The model is a **required** argument. It is part of the eval's definition, not a
+runtime detail: swapping judges makes scores incomparable to a stored baseline,
+which is a silent baseline invalidation. It is folded into the cache key, so a
+swap is a cache miss rather than a reuse of the previous model's grades.
+Grading is a forced, `strict` tool call — there is no free-text parsing step
+that can fail partway through a paid run. Latency is deliberately *not* hashed,
+so rerunning an unchanged eval costs nothing.
+
+## Checks
+
+A check declares **either** a fixed threshold **or** a comparison against the
+stored baseline — never both, never neither.
+
+```yaml
+checks:
+  - id: recall_floor
+    metric: recall@10
+    op: ">="            # "<=" | ">=" | "=="
+    threshold: 0.60
+
+  - id: p95_ceiling
+    metric: latency_p95
+    op: "<="
+    threshold: 800
+    level: warn          # "block" (default) | "warn"
+
+  - id: no_ndcg_regression
+    metric: ndcg@10
+    vs_baseline: no_significant_regression
+    alpha: 0.05
+```
+
+```python
+from evalkit import load_checks
+
+specs = load_checks("evals/checks.yaml")
+```
+
+Declaring both leaves two verdicts for one check with no rule for combining
+them. Declaring neither is worse — a line in a config file that gates nothing
+while reading as coverage. Both raise at load time, as do an unknown key (a
+typo'd `treshold` would otherwise gate the wrong thing), a duplicate id, a file
+that loads zero checks, and an `alpha` on a threshold check, which has no
+significance test to apply it to.
+
+Metric names are **not** resolved at load time — a config may legitimately name
+a metric the client registers later.
 
 ## Example
 

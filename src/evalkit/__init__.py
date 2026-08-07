@@ -28,6 +28,7 @@ optional — `run()` accepts any objects exposing `.id`, so you can bring your o
 query type. See examples/custom_client for a non-BEIR integration.
 """
 
+from evalkit.checks import CheckError, CheckSpec, load_checks
 from evalkit.corpus import Doc, Query, load_corpus, load_qrels, load_queries
 
 # Importing goldens registers the built-in jsonl/yaml/csv loaders.
@@ -74,6 +75,8 @@ __all__ = [
     "CallableTarget",
     "CaseMetricFn",
     "CaseResult",
+    "CheckError",
+    "CheckSpec",
     "Doc",
     "GoldenCase",
     "GoldenError",
@@ -90,6 +93,7 @@ __all__ = [
     "TargetError",
     "TargetResponse",
     "__version__",
+    "load_checks",
     "load_corpus",
     "load_goldens",
     "load_qrels",
