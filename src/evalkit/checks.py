@@ -24,13 +24,27 @@ from __future__ import annotations
 
 import math
 import operator
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
+
+
+class HasCaseId(Protocol):
+    """Any result row that knows which case it came from.
+
+    Structural on purpose. `checks.py` importing `runner` would close the
+    import cycle that `evalkit/__init__` is carefully ordered to avoid, and a
+    check has no business knowing what a run looks like — it needs one field.
+    Satisfied by both `QueryResult` and `CaseResult`.
+    """
+
+    @property
+    def query_id(self) -> str: ...
+
 
 # Fixed, deliberately not configurable. See `compare` below.
 REL_TOL = 1e-9
@@ -98,6 +112,15 @@ class CheckSpec:
     op: str | None  # "<=" ">=" "=="
     threshold: float | None
     vs_baseline: str | None  # "no_significant_regression"
+    # Restrict this check to named cases. `None` means every case in the run.
+    #
+    # Unlike op/threshold/vs_baseline this one DOES default, because the
+    # reasoning that makes those defaults dangerous does not apply: omitting
+    # them makes a check that gates nothing, while omitting `scope` makes a
+    # check that gates everything. The failure mode specific to scope — a check
+    # that matches no cases and passes vacuously — is caught in `select`, not by
+    # forcing every call site to write `scope=None`.
+    scope: tuple[str, ...] | None = None
     alpha: float = 0.05
     level: str = "block"  # "block" | "warn"
 
@@ -106,6 +129,26 @@ class CheckSpec:
             raise CheckError("a check needs a non-empty id")
         if not self.metric or not self.metric.strip():
             raise CheckError(f"check {self.id!r}: needs a non-empty metric name")
+
+        if self.scope is not None:
+            # Accept a list from the loader; store a tuple so the spec stays
+            # frozen and hashable.
+            scope = tuple(self.scope)
+            if not scope:
+                raise CheckError(
+                    f"check {self.id!r}: declares an empty scope, which matches no "
+                    f"cases and would pass vacuously. Omit `scope` to cover every "
+                    f"case, or name the ones you mean."
+                )
+            if any(not str(case_id).strip() for case_id in scope):
+                raise CheckError(f"check {self.id!r}: scope contains an empty case id")
+            duplicates = sorted({c for c in scope if scope.count(c) > 1})
+            if duplicates:
+                raise CheckError(
+                    f"check {self.id!r}: scope repeats {', '.join(duplicates)}. A "
+                    f"repeated case would be weighted twice in the aggregate."
+                )
+            object.__setattr__(self, "scope", scope)
 
         declares_threshold = self.op is not None or self.threshold is not None
         declares_baseline = self.vs_baseline is not None
@@ -185,7 +228,48 @@ class CheckSpec:
             if self.is_threshold and self.threshold is not None
             else f"{self.metric} {self.vs_baseline} (alpha={self.alpha:g})"
         )
-        return f"{self.id}: {condition} [{self.level}]"
+        where = f" over {len(self.scope)} case(s)" if self.scope is not None else ""
+        return f"{self.id}: {condition}{where} [{self.level}]"
+
+    def select[R: HasCaseId](self, rows: Sequence[R]) -> list[R]:
+        """The rows this check applies to, in the run's order.
+
+        Raises rather than returning a short list when a scoped case produced no
+        row. A check that quietly evaluates four of its six cases reports the
+        same green as one that evaluated all six, and the difference is exactly
+        the case that fell over — this is how a gate ends up certifying the run
+        that broke it. Unknown ids are already refused at config load
+        (`load_checks(..., known_case_ids=...)`), so reaching here means the
+        case was known and did not produce a row: it errored, timed out, or was
+        dropped by the runner.
+        """
+        if self.scope is None:
+            if not rows:
+                raise CheckError(
+                    f"check {self.id!r}: the run has no cases, so this check would "
+                    f"pass without evaluating anything."
+                )
+            return list(rows)
+
+        wanted = set(self.scope)
+        selected = [row for row in rows if row.query_id in wanted]
+        missing = sorted(wanted - {row.query_id for row in rows})
+        if missing:
+            raise CheckError(
+                f"check {self.id!r}: scoped to {len(wanted)} case(s) but "
+                f"{len(missing)} produced no result: {', '.join(missing)}. A scoped "
+                f"check must evaluate every case it names — a floor checked on a "
+                f"subset is a floor that was not checked."
+            )
+        return selected
+
+    def coverage[R: HasCaseId](self, rows: Sequence[R]) -> str:
+        """`4/4 cases` — what the artifact reports so green means something.
+
+        A scoped check that says only "pass" leaves the reader unable to tell a
+        gate that held from a gate that matched nothing.
+        """
+        return f"{len(self.select(rows))}/{len(self.scope) if self.scope else len(rows)} cases"
 
 
 class _CheckModel(BaseModel):
@@ -200,6 +284,7 @@ class _CheckModel(BaseModel):
     op: str | None = None
     threshold: float | None = None
     vs_baseline: str | None = None
+    scope: list[str] | None = None
     alpha: float = 0.05
     level: str = "block"
 
@@ -234,6 +319,7 @@ def _spec_from_row(row: Any, where: str) -> CheckSpec:
             op=model.op,
             threshold=model.threshold,
             vs_baseline=model.vs_baseline,
+            scope=tuple(model.scope) if model.scope is not None else None,
             alpha=model.alpha,
             level=model.level,
         )
@@ -241,8 +327,18 @@ def _spec_from_row(row: Any, where: str) -> CheckSpec:
         raise CheckError(f"{where}: {exc}") from exc
 
 
-def load_checks(path: Path | str) -> list[CheckSpec]:
-    """Load a checks file: a `checks:` mapping key, or a bare list of checks."""
+def load_checks(
+    path: Path | str, *, known_case_ids: Collection[str] | None = None
+) -> list[CheckSpec]:
+    """Load a checks file: a `checks:` mapping key, or a bare list of checks.
+
+    Pass `known_case_ids` (usually `GoldenSet` ids) to validate every `scope`
+    against them **at load**. A typo'd case id is a config error, and a config
+    error should surface when the config is read — not after a full scored run
+    has been paid for, and never as a check that silently covers less than it
+    says. Metric names are deliberately still not resolved here (see the module
+    docstring): a metric may be registered later, but a case id cannot be.
+    """
     path = Path(path)
     if not path.exists():
         raise CheckError(f"checks file not found: {path}")
@@ -275,6 +371,19 @@ def load_checks(path: Path | str) -> list[CheckSpec]:
             )
         seen[spec.id] = i
         specs.append(spec)
+
+    if known_case_ids is not None:
+        known = set(known_case_ids)
+        for spec in specs:
+            if spec.scope is None:
+                continue
+            unknown = sorted(set(spec.scope) - known)
+            if unknown:
+                raise CheckError(
+                    f"{path} (check {spec.id!r}): scope names {len(unknown)} case(s) "
+                    f"that do not exist: {', '.join(unknown)}. Known case ids: "
+                    f"{', '.join(sorted(known)) or '(none)'}"
+                )
     return specs
 
 
@@ -286,6 +395,7 @@ __all__ = [
     "VS_BASELINE_MODES",
     "CheckError",
     "CheckSpec",
+    "HasCaseId",
     "compare",
     "load_checks",
 ]
