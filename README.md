@@ -311,6 +311,76 @@ significance test to apply it to.
 Metric names are **not** resolved at load time — a config may legitimately name
 a metric the client registers later.
 
+### `scope` — gate on named cases
+
+A check with no `scope` covers every case in the run. `scope` restricts it to
+the ones you name:
+
+```yaml
+checks:
+  # the cases that already work hold an absolute floor
+  - id: controls_hold
+    metric: ndcg@3
+    scope: [cp-surry-any, cp-newtown-pub, cp-bondi-any]
+    op: ">="
+    threshold: 1.0
+
+  # everything else, including the known-broken cases, only may not get worse
+  - id: no_regression
+    metric: ndcg@3
+    vs_baseline: no_significant_regression
+```
+
+That pairing is the point. On a set where some cases are known-broken and
+baselined at zero, a single absolute threshold across everything is red on day
+one — and a gate that is red on day one is switched off inside a week. Scoped
+floors let the working cases hold a hard line while the broken ones are gated
+only on further degradation, so the gate is green today and still fails the
+moment something real regresses. As each defect is fixed you promote a new
+baseline and the old failures become the new floor.
+
+It is also what keeps per-case gating out of every client. Without it, each
+project reimplements the same loop over `per_query` in its own runner, which is
+the boundary this package exists to hold: clients write their cases, their
+metrics and their thresholds — not their gate logic.
+
+`scope` is orthogonal to the either/or above: it works on threshold and
+`vs_baseline` checks alike.
+
+**Two ways a scoped check can lie, and both raise.**
+
+*Naming a case that does not exist* is refused at **load**, when you pass the
+ids you have:
+
+```python
+specs = load_checks("evals/checks.yaml", known_case_ids=goldens.ids())
+# CheckError: scope names 1 case(s) that do not exist: cp-newton-pub
+```
+
+A typo'd case id is a config error, and a config error should surface when the
+config is read — not after a full scored run has been paid for. `known_case_ids`
+is optional, so a client that has not loaded its goldens yet can still read
+config; supply it wherever you can.
+
+*Passing on cases it never evaluated* is refused at **run**, by `select`:
+
+```python
+spec.select(result.per_query)
+# CheckError: check 'controls_hold': scoped to 3 case(s) but 1 produced no
+# result: cp-bondi-any. A scoped check must evaluate every case it names —
+# a floor checked on a subset is a floor that was not checked.
+```
+
+Reaching that error means the case was known and produced no row — it errored,
+timed out, or the runner dropped it. Evaluating the survivors would report the
+same green as a full pass, and the difference is exactly the case that fell
+over. An empty `scope: []` is refused outright, as is a repeated case id, which
+would be weighted twice.
+
+Report `spec.coverage(rows)` alongside the verdict — `controls_hold: pass
+(4/4 cases)`. A scoped check that prints only "pass" leaves the reader unable to
+tell a gate that held from a gate that matched nothing.
+
 ### Comparison
 
 `<=` and `>=` are exact. A threshold is a line, and a tolerance around it just
