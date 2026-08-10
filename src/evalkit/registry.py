@@ -3,14 +3,23 @@ functions — never by editing anything inside `evalkit`.
 
 Three registries, because three genuinely different signatures exist:
 
-    @register_metric("recall@1")     (TargetResponse, GoldenCase) -> float
-    @register_aggregate("latency_p95")  (Sequence[CaseResult])    -> float
-    @register_loader("jsonl")        (Path)                       -> GoldenSet
+    @register_metric("recall@1", higher_is_better=True)
+    @register_aggregate("latency_p95", higher_is_better=False)
+    @register_loader("jsonl")
 
 A per-case metric scores one response against one golden. An aggregate needs the
 whole run at once — a percentile or a concentration share cannot be computed one
 row at a time. Keeping them apart means each callable has one honest signature
 instead of a union that defeats `mypy --strict`.
+
+**`higher_is_better` is required and keyword-only.** Which direction counts as a
+regression is a property of the metric, not of the check that reads it: recall
+falling is a regression, a hallucination count falling is an improvement, and
+`max_item_share` and `entropy` point opposite ways on the same run. Nothing
+outside the metric can know. Defaulting it to True would mean the first
+lower-is-better metric anyone registers silently gates backwards — a regression
+gate that passes the exact change it exists to block, which is worse than no
+gate because it reads as coverage.
 
 Registration is fail-loud: a duplicate name raises rather than silently
 replacing, and an unknown name raises with the list of what is registered.
@@ -43,6 +52,10 @@ LoaderFn = Callable[[Path], "GoldenSet"]
 _METRICS: dict[str, CaseMetricFn] = {}
 _AGGREGATES: dict[str, AggregateFn] = {}
 _LOADERS: dict[str, LoaderFn] = {}
+
+# Shared across both metric tables, which is safe because `_claim` keeps those
+# two namespaces disjoint. One table means `polarity()` needs no dispatch.
+_POLARITY: dict[str, bool] = {}
 
 
 class RegistryError(RuntimeError):
@@ -77,23 +90,35 @@ def _claim(
         )
 
 
-def register_metric[M: CaseMetricFn](name: str) -> Callable[[M], M]:
-    """Register a per-case metric: (TargetResponse, GoldenCase) -> float."""
+def register_metric[M: CaseMetricFn](
+    name: str, *, higher_is_better: bool
+) -> Callable[[M], M]:
+    """Register a per-case metric: (TargetResponse, GoldenCase) -> float.
+
+    `higher_is_better` says which direction is a regression. See the module
+    docstring for why it has no default.
+    """
 
     def decorate(fn: M) -> M:
+        # _claim first: a rejected registration must leave nothing behind, or a
+        # later polarity() would answer for a function that was never installed.
         _claim(_METRICS, name, "metric", exclusive_with=_AGGREGATES)
         _METRICS[name] = fn
+        _POLARITY[name] = higher_is_better
         return fn
 
     return decorate
 
 
-def register_aggregate[A: AggregateFn](name: str) -> Callable[[A], A]:
-    """Register a whole-run metric: (paired rows and responses) -> float."""
+def register_aggregate[A: AggregateFn](
+    name: str, *, higher_is_better: bool
+) -> Callable[[A], A]:
+    """Register a whole-run metric: (Sequence[CaseResult]) -> float."""
 
     def decorate(fn: A) -> A:
         _claim(_AGGREGATES, name, "aggregate", exclusive_with=_METRICS)
         _AGGREGATES[name] = fn
+        _POLARITY[name] = higher_is_better
         return fn
 
     return decorate
@@ -129,6 +154,19 @@ def get_loader(name: str) -> LoaderFn:
     return _lookup(_LOADERS, name, "loader")
 
 
+def polarity(name: str) -> bool:
+    """True when a higher value of `name` is a better run.
+
+    The gate reads this to decide which direction of change is a regression.
+    Unknown names raise rather than assuming a direction: a wrong guess here
+    produces a gate that passes regressions silently.
+    """
+    if name not in _POLARITY:
+        known = ", ".join(sorted(_POLARITY)) or "(none registered)"
+        raise RegistryError(f"unknown metric {name!r}. Registered: {known}")
+    return _POLARITY[name]
+
+
 def is_aggregate(name: str) -> bool:
     """True when `name` names a whole-run metric rather than a per-case one."""
     return name in _AGGREGATES
@@ -158,6 +196,7 @@ def _reset_for_tests() -> None:
     _METRICS.clear()
     _AGGREGATES.clear()
     _LOADERS.clear()
+    _POLARITY.clear()
 
 
 __all__ = [
@@ -169,6 +208,7 @@ __all__ = [
     "get_loader",
     "get_metric",
     "is_aggregate",
+    "polarity",
     "register_aggregate",
     "register_loader",
     "register_metric",

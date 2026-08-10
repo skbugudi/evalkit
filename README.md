@@ -138,14 +138,23 @@ package needs editing.
 from evalkit import register_metric, register_aggregate, register_loader
 
 
-@register_metric("precision")  # (TargetResponse, GoldenCase) -> float
+# per-case: (TargetResponse, GoldenCase) -> float
+@register_metric("precision", higher_is_better=True)
 def precision(response, case) -> float:
     hits = sum(1 for i in response.ranked_ids[:3] if i in case.relevant)
     return hits / 3
 
 
-@register_aggregate("latency_p95")  # (paired rows+responses) -> float
-def latency_p95(pairs) -> float: ...
+# the direction that makes this one a regression is the opposite one
+@register_metric("unsupported_claims", higher_is_better=False)
+def unsupported_claims(response, case) -> float:
+    return float(count_unsupported(response.text))
+
+
+# whole-run: (Sequence[CaseResult]) -> float
+@register_aggregate("cost_per_query", higher_is_better=False)
+def cost_per_query(rows) -> float:
+    return sum(r.response.meta.get("cost_usd", 0.0) for r in rows) / len(rows)
 
 
 @register_loader("parquet")  # (Path) -> GoldenSet
@@ -154,6 +163,19 @@ def load_parquet(path) -> GoldenSet: ...
 
 Duplicate names raise. A name may be a per-case metric **or** an aggregate,
 never both, so check resolution is unambiguous.
+
+### `higher_is_better` is required
+
+It has no default, on purpose. Which direction counts as a regression is a
+property of the metric, not of the check that reads it — recall falling is a
+regression, an unsupported-claim count falling is an improvement, and
+`max_item_share` and `entropy` point opposite ways on the very same run. Nothing
+outside the metric can know.
+
+Defaulting it to `True` would mean the first lower-is-better metric anyone
+registers silently gates backwards: a regression gate that passes the exact
+change it exists to block, while still reading as coverage. `polarity(name)`
+returns it; unknown names raise rather than assuming a direction.
 
 ### Two metric tables — read this before registering anything
 
@@ -193,6 +215,200 @@ pool, so use it as a context manager (or call `.close()`).
 Everything fails loudly: an unreachable target, a malformed golden, a JSON body
 that isn't an object, or a golden file that loads zero cases all raise rather
 than producing a zero that looks like a quality regression.
+
+## Built-in metrics
+
+Importing `evalkit` registers these. `registered()` returns the live list.
+
+| Name | Kind | Polarity | Notes |
+|---|---|---|---|
+| `recall@1/3/5/10/20`, `ndcg@10` | per-case | higher better | adapts the verified core functions to `(TargetResponse, GoldenCase)` |
+| `latency_p50/p95/p99`, `latency_mean` | aggregate | lower better | **nearest-rank**, not `floor(n·p)` |
+| `max_item_share`, `max_item_share@1/3/10` | aggregate | lower better | fraction of **queries** an item appears in |
+| `entropy` | aggregate | higher better | normalised to [0, 1] so catalogue sizes compare |
+
+Add a `k` without editing the package:
+
+```python
+from evalkit.metrics.retrieval import register_retrieval_metric
+from evalkit.metrics.core import recall_at_k
+
+# registers "recall@50"
+register_retrieval_metric("recall", recall_at_k, 50, higher_is_better=True)
+```
+
+**Percentiles are nearest-rank on purpose.** The common hand-written form
+`sorted[floor(n * p / 100)]` returns the *maximum* whenever `n · p / 100` is an
+integer — at p95 that is every run size divisible by 20. A 20-case eval then
+reports its worst case and labels it p95.
+
+**`max_item_share` counts queries, not slots.** If 100 queries return 3 items
+each and one item appears in 40 of them, its share is 0.40, not 0.13. The
+question "am I showing everyone the same thing" is about queries; a slot-count
+denominator dilutes exactly that signal. Ids are deduped within one response, so
+a target that repeats an id cannot inflate its own share.
+
+### LLM-as-judge
+
+```python
+from evalkit import register_metric
+from evalkit.metrics import LLMJudge
+
+judge = LLMJudge(
+    rubric="Score 5 if the answer is correct and complete, 1 if it is wrong.",
+    model="claude-haiku-4-5",  # required — there is no default
+    scale=5,
+    cache_path=".evalkit/judge-cache.json",
+)
+register_metric("helpfulness", higher_is_better=True)(judge)
+```
+
+The model is a **required** argument. It is part of the eval's definition, not a
+runtime detail: swapping judges makes scores incomparable to a stored baseline,
+which is a silent baseline invalidation. It is folded into the cache key, so a
+swap is a cache miss rather than a reuse of the previous model's grades.
+Grading is a forced, `strict` tool call — there is no free-text parsing step
+that can fail partway through a paid run. Latency is deliberately *not* hashed,
+so rerunning an unchanged eval costs nothing.
+
+## Checks
+
+A check declares **either** a fixed threshold **or** a comparison against the
+stored baseline — never both, never neither.
+
+```yaml
+checks:
+  - id: recall_floor
+    metric: recall@10
+    op: ">="            # "<=" | ">=" | "=="
+    threshold: 0.60
+
+  - id: p95_ceiling
+    metric: latency_p95
+    op: "<="
+    threshold: 800
+    level: warn          # "block" (default) | "warn"
+
+  - id: no_ndcg_regression
+    metric: ndcg@10
+    vs_baseline: no_significant_regression
+    alpha: 0.05
+```
+
+```python
+from evalkit import load_checks
+
+specs = load_checks("evals/checks.yaml")
+```
+
+Declaring both leaves two verdicts for one check with no rule for combining
+them. Declaring neither is worse — a line in a config file that gates nothing
+while reading as coverage. Both raise at load time, as do an unknown key (a
+typo'd `treshold` would otherwise gate the wrong thing), a duplicate id, a file
+that loads zero checks, and an `alpha` on a threshold check, which has no
+significance test to apply it to.
+
+Metric names are **not** resolved at load time — a config may legitimately name
+a metric the client registers later.
+
+### `scope` — gate on named cases
+
+A check with no `scope` covers every case in the run. `scope` restricts it to
+the ones you name:
+
+```yaml
+checks:
+  # the cases that already work hold an absolute floor
+  - id: controls_hold
+    metric: ndcg@3
+    scope: [cp-surry-any, cp-newtown-pub, cp-bondi-any]
+    op: ">="
+    threshold: 1.0
+
+  # everything else, including the known-broken cases, only may not get worse
+  - id: no_regression
+    metric: ndcg@3
+    vs_baseline: no_significant_regression
+```
+
+That pairing is the point. On a set where some cases are known-broken and
+baselined at zero, a single absolute threshold across everything is red on day
+one — and a gate that is red on day one is switched off inside a week. Scoped
+floors let the working cases hold a hard line while the broken ones are gated
+only on further degradation, so the gate is green today and still fails the
+moment something real regresses. As each defect is fixed you promote a new
+baseline and the old failures become the new floor.
+
+It is also what keeps per-case gating out of every client. Without it, each
+project reimplements the same loop over `per_query` in its own runner, which is
+the boundary this package exists to hold: clients write their cases, their
+metrics and their thresholds — not their gate logic.
+
+`scope` is orthogonal to the either/or above: it works on threshold and
+`vs_baseline` checks alike.
+
+**Two ways a scoped check can lie, and both raise.**
+
+*Naming a case that does not exist* is refused at **load**, when you pass the
+ids you have:
+
+```python
+specs = load_checks("evals/checks.yaml", known_case_ids=goldens.ids())
+# CheckError: scope names 1 case(s) that do not exist: cp-newton-pub
+```
+
+A typo'd case id is a config error, and a config error should surface when the
+config is read — not after a full scored run has been paid for. `known_case_ids`
+is optional, so a client that has not loaded its goldens yet can still read
+config; supply it wherever you can.
+
+*Passing on cases it never evaluated* is refused at **run**, by `select`:
+
+```python
+spec.select(result.per_query)
+# CheckError: check 'controls_hold': scoped to 3 case(s) but 1 produced no
+# result: cp-bondi-any. A scoped check must evaluate every case it names —
+# a floor checked on a subset is a floor that was not checked.
+```
+
+Reaching that error means the case was known and produced no row — it errored,
+timed out, or the runner dropped it. Evaluating the survivors would report the
+same green as a full pass, and the difference is exactly the case that fell
+over. An empty `scope: []` is refused outright, as is a repeated case id, which
+would be weighted twice.
+
+Report `spec.coverage(rows)` alongside the verdict — `controls_hold: pass
+(4/4 cases)`. A scoped check that prints only "pass" leaves the reader unable to
+tell a gate that held from a gate that matched nothing.
+
+### Comparison
+
+`<=` and `>=` are exact. A threshold is a line, and a tolerance around it just
+moves the line somewhere undocumented.
+
+`==` uses a **fixed** tolerance —
+`math.isclose(observed, threshold, rel_tol=1e-9, abs_tol=1e-12)`. Exact equality
+would mostly work: essentially every legitimate `==` in an eval config is a
+zero-tolerance count (`error_count == 0`) or a boundary rate
+(`pass_rate == 1.0`), and nobody sanely writes `ndcg@10 == 0.7377`. The problem
+is not wrongness but a confusing failure — a report printing `0.0000` beside a
+check that failed on `1e-17`. The `abs_tol` is the load-bearing half: `isclose`
+with only a relative tolerance never matches against zero, which is the main
+case.
+
+The tolerance takes no argument and is not a config key. A per-check tolerance
+is a strictness dial, and a gate whose strictness is tunable per check is a gate
+someone quietly loosens under deadline.
+
+**For a zero-tolerance count, prefer `op: "<="` with `threshold: 0`.** It is
+unambiguous and sidesteps what `==` means on a float entirely.
+
+```yaml
+  - id: no_unsupported_claims
+    metric: unsupported_claims
+    op: "<="
+    threshold: 0
+```
 
 ## Example
 
