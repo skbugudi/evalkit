@@ -1,6 +1,13 @@
 [project]
-name = "evalkit"
-version = "0.1.0"
+# DISTRIBUTION name only. The import name stays `evalkit` (see below).
+# `evalkit` on PyPI is taken by an unrelated project ("EVolutionary
+# ALgorithms KITs"), so the published name carries the differentiator this
+# package actually has: paired-bootstrap significance testing.
+name = "paired-evalkit"
+# 0.2.0, not 0.1.0: stages 1-3 (targets, goldens, registry, metrics package,
+# checks, scope) all landed after 0.1.0 was set, and the judge cache key
+# changed, which invalidates any cache written by an earlier build.
+version = "0.2.0"
 description = "Per-query eval results and paired-bootstrap significance testing for retrieval and LLM systems"
 readme = "README.md"
 requires-python = ">=3.12"

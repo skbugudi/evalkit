@@ -24,10 +24,30 @@ if not v.significant:
 ## Install
 
 ```bash
-uv add "evalkit @ git+https://github.com/skbugudi/evalkit"
+uv add paired-evalkit
 # or
-pip install "evalkit @ git+https://github.com/skbugudi/evalkit"
+pip install paired-evalkit
 ```
+
+```python
+import evalkit  # the import name is `evalkit`, not `paired_evalkit`
+```
+
+**The distribution is `paired-evalkit`; the import is `evalkit`.** `evalkit` on
+PyPI is an unrelated project (evolutionary algorithms), so the published name
+carries the differentiator this package actually has. If you happen to have both
+installed they share the `evalkit` module name and will conflict — uninstall one.
+
+To pin a specific commit instead of a release:
+
+```bash
+uv add "evalkit @ git+https://github.com/skbugudi/evalkit@<sha>"
+```
+
+Pin a rev rather than a bare URL. Unpinned, a resolve tracks whatever `main`
+holds, so an upstream merge changes your CI with no commit in your repo — and a
+metric-definition change makes previously saved baselines incomparable with
+nothing saying so.
 
 Python 3.12+. Runtime dependencies: `numpy`, `httpx`, `pydantic`, `pyyaml`,
 `typer`, `anthropic` (the last used only by the LLM judge).
