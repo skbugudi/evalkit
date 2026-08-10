@@ -74,3 +74,10 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A re-run of an already-published tag is a no-op, not a failure.
+          # PyPI versions are immutable, so a second upload of the same version
+          # is correctly rejected — but that surfaces as a red workflow for a
+          # release that actually succeeded, and a permanently red workflow is
+          # how a team learns to stop reading CI.
+          skip-existing: true
